@@ -1,0 +1,466 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-decimal`: 128-bit exact base-10 financial decimal arithmetic with 6 explicit rounding modes for Rattle.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use rattle_bigint::U256;
+use std::cmp::Ordering;
+use std::fmt;
+
+pub const MAX_SCALE: u8 = 28;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoundingMode {
+    /// Round toward zero (truncate).
+    Down,
+    /// Round away from zero.
+    Up,
+    /// Round toward negative infinity.
+    Floor,
+    /// Round toward positive infinity (e.g. conservative buyer debit ceiling).
+    Ceiling,
+    /// Round ties to nearest even digit (Banker's rounding).
+    HalfEven,
+    /// Round ties away from zero.
+    HalfUp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecimalError {
+    ScaleOutOfRange,
+    Overflow,
+    DivisionByZero,
+    InvalidFormat,
+}
+
+/// Exact base-10 decimal value equal to `mantissa * 10^(-scale)` (`0 <= scale <= 28`).
+#[derive(Clone, Copy, Debug)]
+pub struct Decimal {
+    mantissa: i128,
+    scale: u8,
+}
+
+pub const fn pow10_u128(exp: u8) -> u128 {
+    let mut acc = 1u128;
+    let mut i = 0;
+    while i < exp {
+        acc *= 10;
+        i += 1;
+    }
+    acc
+}
+
+impl Decimal {
+    pub const ZERO: Decimal = Decimal {
+        mantissa: 0,
+        scale: 0,
+    };
+    pub const ONE: Decimal = Decimal {
+        mantissa: 1,
+        scale: 0,
+    };
+
+    pub fn new(mantissa: i128, scale: u8) -> Result<Decimal, DecimalError> {
+        if scale > MAX_SCALE {
+            return Err(DecimalError::ScaleOutOfRange);
+        }
+        Ok(Decimal { mantissa, scale })
+    }
+
+    pub const fn from_i64(v: i64) -> Decimal {
+        Decimal {
+            mantissa: v as i128,
+            scale: 0,
+        }
+    }
+
+    pub const fn from_u64(v: u64) -> Decimal {
+        Decimal {
+            mantissa: v as i128,
+            scale: 0,
+        }
+    }
+
+    pub fn mantissa(self) -> i128 {
+        self.mantissa
+    }
+
+    pub fn scale(self) -> u8 {
+        self.scale
+    }
+
+    pub fn is_zero(self) -> bool {
+        self.mantissa == 0
+    }
+
+    pub fn is_negative(self) -> bool {
+        self.mantissa < 0
+    }
+
+    /// Strips trailing fractional zeros (`12.3400 -> 12.34`).
+    pub fn normalize(mut self) -> Decimal {
+        if self.mantissa == 0 {
+            return Decimal::ZERO;
+        }
+        while self.scale > 0 && (self.mantissa % 10) == 0 {
+            self.mantissa /= 10;
+            self.scale -= 1;
+        }
+        self
+    }
+
+    fn align_scales(a: Decimal, b: Decimal) -> Result<(i128, i128, u8), DecimalError> {
+        if a.scale == b.scale {
+            return Ok((a.mantissa, b.mantissa, a.scale));
+        }
+        if a.scale < b.scale {
+            let diff = b.scale - a.scale;
+            let factor = pow10_u128(diff) as i128;
+            let scaled = a
+                .mantissa
+                .checked_mul(factor)
+                .ok_or(DecimalError::Overflow)?;
+            Ok((scaled, b.mantissa, b.scale))
+        } else {
+            let diff = a.scale - b.scale;
+            let factor = pow10_u128(diff) as i128;
+            let scaled = b
+                .mantissa
+                .checked_mul(factor)
+                .ok_or(DecimalError::Overflow)?;
+            Ok((a.mantissa, scaled, a.scale))
+        }
+    }
+
+    pub fn checked_add(self, rhs: Decimal) -> Result<Decimal, DecimalError> {
+        let (am, bm, sc) = Self::align_scales(self.normalize(), rhs.normalize())?;
+        let sum = am.checked_add(bm).ok_or(DecimalError::Overflow)?;
+        Ok(Decimal {
+            mantissa: sum,
+            scale: sc,
+        })
+    }
+
+    pub fn checked_sub(self, rhs: Decimal) -> Result<Decimal, DecimalError> {
+        let (am, bm, sc) = Self::align_scales(self.normalize(), rhs.normalize())?;
+        let diff = am.checked_sub(bm).ok_or(DecimalError::Overflow)?;
+        Ok(Decimal {
+            mantissa: diff,
+            scale: sc,
+        })
+    }
+
+    /// Multiplies `self * rhs` using an exact 256-bit intermediate product and rounds to `target_scale`.
+    pub fn checked_mul_rounded(
+        self,
+        rhs: Decimal,
+        target_scale: u8,
+        mode: RoundingMode,
+    ) -> Result<Decimal, DecimalError> {
+        if target_scale > MAX_SCALE {
+            return Err(DecimalError::ScaleOutOfRange);
+        }
+        if self.mantissa == 0 || rhs.mantissa == 0 {
+            return Ok(Decimal {
+                mantissa: 0,
+                scale: target_scale,
+            });
+        }
+        let negative = (self.mantissa < 0) ^ (rhs.mantissa < 0);
+        let a_abs = U256::from_u128(self.mantissa.unsigned_abs());
+        let b_abs = U256::from_u128(rhs.mantissa.unsigned_abs());
+        let prod_512 = a_abs.widening_mul(&b_abs);
+        let prod_256 = prod_512.low_u256().ok_or(DecimalError::Overflow)?;
+
+        let raw_scale = self.scale + rhs.scale;
+        let rounded_abs = if raw_scale <= target_scale {
+            let up_factor = U256::from_u128(pow10_u128(target_scale - raw_scale));
+            prod_256
+                .widening_mul(&up_factor)
+                .low_u256()
+                .ok_or(DecimalError::Overflow)?
+        } else {
+            let drop_digits = raw_scale - target_scale;
+            let divisor = pow10_u256(drop_digits);
+            let (q, r) = prod_256.div_rem(&divisor).ok_or(DecimalError::DivisionByZero)?;
+            apply_rounding_u256(q, r, divisor, negative, mode)?
+        };
+
+        let u_val = rounded_abs.to_u128().ok_or(DecimalError::Overflow)?;
+        let signed = to_signed_i128(u_val, negative)?;
+        Ok(Decimal {
+            mantissa: signed,
+            scale: target_scale,
+        })
+    }
+
+    /// Divides `self / rhs` at exact `target_scale` precision using 256-bit scaled numerator and explicit `mode`.
+    pub fn checked_div_rounded(
+        self,
+        rhs: Decimal,
+        target_scale: u8,
+        mode: RoundingMode,
+    ) -> Result<Decimal, DecimalError> {
+        if target_scale > MAX_SCALE {
+            return Err(DecimalError::ScaleOutOfRange);
+        }
+        if rhs.mantissa == 0 {
+            return Err(DecimalError::DivisionByZero);
+        }
+        if self.mantissa == 0 {
+            return Ok(Decimal {
+                mantissa: 0,
+                scale: target_scale,
+            });
+        }
+
+        let negative = (self.mantissa < 0) ^ (rhs.mantissa < 0);
+        let num_base = U256::from_u128(self.mantissa.unsigned_abs());
+        let den_base = U256::from_u128(rhs.mantissa.unsigned_abs());
+
+        // Effective value = (num / den) * 10^(rhs.scale - self.scale).
+        // To obtain mantissa at target_scale, multiply by 10^(target_scale + rhs.scale - self.scale).
+        let shift = (target_scale as i32) + (rhs.scale as i32) - (self.scale as i32);
+        let (scaled_num, scaled_den) = if shift >= 0 {
+            let mult = pow10_u256(shift as u8);
+            let wide = num_base.widening_mul(&mult);
+            let n256 = wide.low_u256().ok_or(DecimalError::Overflow)?;
+            (n256, den_base)
+        } else {
+            let mult = pow10_u256((-shift) as u8);
+            let d256 = den_base
+                .widening_mul(&mult)
+                .low_u256()
+                .ok_or(DecimalError::Overflow)?;
+            (num_base, d256)
+        };
+
+        let (q, r) = scaled_num
+            .div_rem(&scaled_den)
+            .ok_or(DecimalError::DivisionByZero)?;
+        let rounded_abs = apply_rounding_u256(q, r, scaled_den, negative, mode)?;
+        let u_val = rounded_abs.to_u128().ok_or(DecimalError::Overflow)?;
+        let signed = to_signed_i128(u_val, negative)?;
+        Ok(Decimal {
+            mantissa: signed,
+            scale: target_scale,
+        })
+    }
+
+    pub fn parse(s: &str) -> Result<Decimal, DecimalError> {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return Err(DecimalError::InvalidFormat);
+        }
+        let (negative, body) = if let Some(rest) = trimmed.strip_prefix('-') {
+            (true, rest)
+        } else if let Some(rest) = trimmed.strip_prefix('+') {
+            (false, rest)
+        } else {
+            (false, trimmed)
+        };
+        if body.is_empty() {
+            return Err(DecimalError::InvalidFormat);
+        }
+
+        let (int_part, frac_part) = match body.split_once('.') {
+            Some((i, f)) => (i, Some(f)),
+            None => (body, None),
+        };
+        if int_part.is_empty() && frac_part.map(|f| f.is_empty()).unwrap_or(true) {
+            return Err(DecimalError::InvalidFormat);
+        }
+
+        let mut acc = 0u128;
+        for b in int_part.bytes() {
+            if !b.is_ascii_digit() {
+                return Err(DecimalError::InvalidFormat);
+            }
+            acc = acc
+                .checked_mul(10)
+                .and_then(|v| v.checked_add((b - b'0') as u128))
+                .ok_or(DecimalError::Overflow)?;
+        }
+
+        let mut scale = 0u8;
+        if let Some(frac) = frac_part {
+            if frac.len() > (MAX_SCALE as usize) {
+                return Err(DecimalError::ScaleOutOfRange);
+            }
+            for b in frac.bytes() {
+                if !b.is_ascii_digit() {
+                    return Err(DecimalError::InvalidFormat);
+                }
+                acc = acc
+                    .checked_mul(10)
+                    .and_then(|v| v.checked_add((b - b'0') as u128))
+                    .ok_or(DecimalError::Overflow)?;
+                scale += 1;
+            }
+        }
+
+        let signed = if acc == 0 {
+            0i128
+        } else {
+            to_signed_i128(acc, negative)?
+        };
+        Ok(Decimal {
+            mantissa: signed,
+            scale,
+        })
+    }
+}
+
+fn pow10_u256(exp: u8) -> U256 {
+    let mut acc = U256::ONE;
+    let ten = U256::from_u64(10);
+    let mut i = 0;
+    while i < exp {
+        acc = acc.widening_mul(&ten).low_u256().unwrap_or(U256::MAX);
+        i += 1;
+    }
+    acc
+}
+
+fn apply_rounding_u256(
+    q: U256,
+    rem: U256,
+    divisor: U256,
+    negative: bool,
+    mode: RoundingMode,
+) -> Result<U256, DecimalError> {
+    if rem.is_zero() {
+        return Ok(q);
+    }
+    let inc = match mode {
+        RoundingMode::Down => false,
+        RoundingMode::Up => true,
+        RoundingMode::Floor => negative,
+        RoundingMode::Ceiling => !negative,
+        RoundingMode::HalfUp => {
+            let twice_rem = rem.add_carrying(&rem);
+            twice_rem.1 || twice_rem.0 >= divisor
+        }
+        RoundingMode::HalfEven => {
+            let twice_rem = rem.add_carrying(&rem);
+            if twice_rem.1 || twice_rem.0 > divisor {
+                true
+            } else if twice_rem.0 == divisor {
+                (q.0[0] & 1) == 1
+            } else {
+                false
+            }
+        }
+    };
+    if inc {
+        q.checked_add(&U256::ONE).ok_or(DecimalError::Overflow)
+    } else {
+        Ok(q)
+    }
+}
+
+fn to_signed_i128(u: u128, negative: bool) -> Result<i128, DecimalError> {
+    if negative {
+        if u == (i128::MAX as u128) + 1 {
+            Ok(i128::MIN)
+        } else if u <= (i128::MAX as u128) {
+            Ok(-(u as i128))
+        } else {
+            Err(DecimalError::Overflow)
+        }
+    } else if u <= (i128::MAX as u128) {
+        Ok(u as i128)
+    } else {
+        Err(DecimalError::Overflow)
+    }
+}
+
+impl PartialEq for Decimal {
+    fn eq(&self, other: &Self) -> bool {
+        let a = self.normalize();
+        let b = other.normalize();
+        a.mantissa == b.mantissa && a.scale == b.scale
+    }
+}
+
+impl Eq for Decimal {}
+
+impl Ord for Decimal {
+    fn cmp(&self, other: &Self) -> Ordering {
+        if let Ok((am, bm, _)) = Self::align_scales(self.normalize(), other.normalize()) {
+            return am.cmp(&bm);
+        }
+        self.is_negative().cmp(&other.is_negative()).reverse()
+    }
+}
+
+impl PartialOrd for Decimal {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl fmt::Display for Decimal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.scale == 0 {
+            return write!(f, "{}", self.mantissa);
+        }
+        let neg = self.mantissa < 0;
+        let abs_str = self.mantissa.unsigned_abs().to_string();
+        let sc = self.scale as usize;
+        if neg {
+            write!(f, "-")?;
+        }
+        if abs_str.len() <= sc {
+            write!(f, "0.")?;
+            for _ in 0..(sc - abs_str.len()) {
+                write!(f, "0")?;
+            }
+            write!(f, "{}", abs_str)
+        } else {
+            let split = abs_str.len() - sc;
+            write!(f, "{}.{}", &abs_str[..split], &abs_str[split..])
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Decimal, RoundingMode};
+
+    #[test]
+    fn exact_decimal_addition_bankers_and_ceiling_rounding() {
+        let a = Decimal::parse("0.1").unwrap();
+        let b = Decimal::parse("0.2").unwrap();
+        let c = a.checked_add(b).unwrap();
+        assert_eq!(c, Decimal::parse("0.30").unwrap());
+        assert_eq!(c.to_string(), "0.3");
+
+        // Exchange quote cost: 1,500 tokens * $0.00825 / 1,000 = $0.012375 USDT
+        let units = Decimal::parse("1.500").unwrap();
+        let px = Decimal::parse("0.00825").unwrap();
+        let exact = units
+            .checked_mul_rounded(px, 6, RoundingMode::Ceiling)
+            .unwrap();
+        assert_eq!(exact.to_string(), "0.012375");
+
+        // Banker's rounding (HalfEven): 2.5 -> 2, 3.5 -> 4
+        let d25 = Decimal::parse("2.5").unwrap();
+        let d35 = Decimal::parse("3.5").unwrap();
+        let one = Decimal::ONE;
+        assert_eq!(
+            d25.checked_mul_rounded(one, 0, RoundingMode::HalfEven)
+                .unwrap()
+                .to_string(),
+            "2"
+        );
+        assert_eq!(
+            d35.checked_mul_rounded(one, 0, RoundingMode::HalfEven)
+                .unwrap()
+                .to_string(),
+            "4"
+        );
+    }
+}

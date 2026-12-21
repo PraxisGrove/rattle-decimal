@@ -1,0 +1,5 @@
+from RattleGenerated.Prelude use Bool, leb, ℕ
+
+-- Scale invariant for rattle-decimal: 0 <= scale <= 28.
+abbrev pub valid_decimal_scale : ℕ → Bool
+valid_decimal_scale scale = leb scale 28
